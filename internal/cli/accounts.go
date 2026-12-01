@@ -531,12 +531,41 @@ func newAccountAlias(use, short string, args cobra.PositionalArgs, cols accountC
 			if len(a) == 1 {
 				filter = a[0]
 			}
-			return runAccountTable(cmd, filter, cols)
+			err := runAccountTable(cmd, filter, cols)
+			if filter != "" {
+				var upe unknownProviderError
+				if errors.As(err, &upe) {
+					// The legacy `usage [provider]` alias never exited
+					// non-zero — it printed the header of an unknown
+					// provider and returned success. Scripts may rely on
+					// that exit code, so it is kept; but the empty table
+					// now says why it is empty, with the shared path's
+					// message verbatim.
+					fmt.Fprintln(cmd.ErrOrStderr(), upe.Error())
+					return nil
+				}
+			}
+			return err
 		},
 	}
 }
 
-// runAccountTable loads the config and prints the account table to cmd's output.
+// unknownProviderError refuses an account-table filter that names no
+// configured provider. The shared path returns it and hard-erroring callers
+// (list today, any future filter taker) exit non-zero; the legacy `usage
+// [provider]` alias detects it with errors.As, prints Error() unchanged and
+// exits 0, so both surfaces word the typo identically.
+type unknownProviderError struct {
+	value, known string
+}
+
+func (e unknownProviderError) Error() string {
+	return fmt.Sprintf("unknown provider %q — known: %s", e.value, e.known)
+}
+
+// runAccountTable loads the config and prints the account table to cmd's
+// output. A non-empty filter that names no configured provider is refused with
+// unknownProviderError — a typo must not look like an accountless provider.
 func runAccountTable(cmd *cobra.Command, filter string, cols accountColumns) error {
 	path, err := configPath()
 	if err != nil {
@@ -546,15 +575,19 @@ func runAccountTable(cmd *cobra.Command, filter string, cols accountColumns) err
 	if err != nil {
 		return err
 	}
-	return printAccounts(cmd.OutOrStdout(), c, filter, cols)
+	return printAccounts(cmd, c, filter, cols)
 }
 
 // aggregateUsage is indirected so tests can count session-log walks.
 var aggregateUsage = usage.Aggregate
 
-// printAccounts writes one row per account of provider filter ("" = all). A row
-// whose dir cannot resolve is dropped only when a column needs the dir.
-func printAccounts(w io.Writer, c *config.Config, filter string, cols accountColumns) error {
+// printAccounts writes one row per account of provider filter ("" = all). A
+// non-empty filter that names no configured provider is refused with
+// unknownProviderError — a typo must not look like an accountless provider —
+// after the header is written, so the legacy alias keeps the header-only
+// stdout it always printed while hard-erroring callers still get the error. A
+// row whose dir cannot resolve is dropped only when a column needs the dir.
+func printAccounts(cmd *cobra.Command, c *config.Config, filter string, cols accountColumns) error {
 	header := []string{"PROVIDER", "ACCOUNT"}
 	if cols.login {
 		header = append(header, "LOGIN", "DIR")
@@ -565,8 +598,16 @@ func printAccounts(w io.Writer, c *config.Config, filter string, cols accountCol
 	if cols.usage {
 		header = append(header, "INPUT", "OUTPUT", "TOTAL", "USED/QUOTA")
 	}
-	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
+	tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 2, 2, ' ', 0)
 	fmt.Fprintln(tw, strings.Join(header, "\t"))
+	if filter != "" {
+		if _, ok := c.Providers[filter]; !ok {
+			if err := tw.Flush(); err != nil {
+				return err
+			}
+			return unknownProviderError{value: filter, known: strings.Join(slices.Sorted(maps.Keys(c.Providers)), ", ")}
+		}
+	}
 	for _, pn := range slices.Sorted(maps.Keys(c.Providers)) {
 		if filter != "" && pn != filter {
 			continue
@@ -600,15 +641,27 @@ func printAccounts(w io.Writer, c *config.Config, filter string, cols accountCol
 				cells = append(cells, active, lastUsed)
 			}
 			if cols.usage {
-				t, _ := aggregateUsage(dir)
-				usedQuota := "-"
-				if quota := p.Accounts[a].Quota; quota > 0 {
-					usedQuota = fmt.Sprintf("%d/%d", t.Total(), quota)
-				}
-				cells = append(cells, fmt.Sprint(t.Input), fmt.Sprint(t.Output), fmt.Sprint(t.Total()), usedQuota)
+				cells = append(cells, usageCells(cmd.ErrOrStderr(), dir, p.Accounts[a].Quota)...)
 			}
 			fmt.Fprintln(tw, strings.Join(cells, "\t"))
 		}
 	}
 	return tw.Flush()
+}
+
+// usageCells renders one account's INPUT/OUTPUT/TOTAL/USED/QUOTA cells. The
+// session-log walk is best-effort and never fatal (ADR-0004): a read error is
+// one warning line on stderr naming the dir, and the row shows "?" — visibly
+// not a real zero — while the command still exits 0.
+func usageCells(errOut io.Writer, dir string, quota int) []string {
+	t, err := aggregateUsage(dir)
+	if err != nil {
+		fmt.Fprintf(errOut, "warning: %s: reading session logs: %v\n", dir, err)
+		return []string{"?", "?", "?", "?"}
+	}
+	usedQuota := "-"
+	if quota > 0 {
+		usedQuota = fmt.Sprintf("%d/%d", t.Total(), quota)
+	}
+	return []string{fmt.Sprint(t.Input), fmt.Sprint(t.Output), fmt.Sprint(t.Total()), usedQuota}
 }

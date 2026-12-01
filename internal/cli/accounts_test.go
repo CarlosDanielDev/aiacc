@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -671,6 +672,114 @@ func TestStatusAndUsageAliasesKeepOutput(t *testing.T) {
 	const wantEmpty = "PROVIDER  ACCOUNT  INPUT  OUTPUT  TOTAL  USED/QUOTA\n"
 	if got := run(newUsageCmd(), "codex"); got != wantEmpty {
 		t.Fatalf("usage codex (no rows) output changed:\n%q\nwant\n%q", got, wantEmpty)
+	}
+}
+
+// TestUsageAliasUnknownProviderKeepsExitZero: the legacy hidden `usage
+// [provider]` alias always exited 0, even for a provider that is not
+// configured. Scripts may rely on that exit code, so it stays 0 — but the
+// empty table now explains itself on stderr, naming the typo and the known
+// providers, with the shared path's message verbatim.
+func TestUsageAliasUnknownProviderKeepsExitZero(t *testing.T) {
+	path := withTempConfig(t)
+	seedConfig(t, path, t.TempDir(), 0) // provider claude, account "work"
+
+	cmd := newUsageCmd()
+	cmd.SetArgs([]string{"typo"})
+	var out, errOut bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&errOut)
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("usage typo must not fail: %v", err)
+	}
+	msg := strings.TrimSpace(errOut.String())
+	if !strings.Contains(msg, `unknown provider "typo"`) || !strings.Contains(msg, "claude") {
+		t.Fatalf("stderr does not name the typo and the known providers: %q", msg)
+	}
+	if got := strings.Fields(strings.SplitN(out.String(), "\n", 2)[0]); !slices.Equal(got, []string{"PROVIDER", "ACCOUNT", "INPUT", "OUTPUT", "TOTAL", "USED/QUOTA"}) {
+		t.Fatalf("usage typo header = %v", got)
+	}
+}
+
+// TestUnknownProviderSharedPathHardErrors: the shared account-table path
+// returns the unknown-provider error (so `list` and future filter takers exit
+// non-zero), and its message is byte-for-byte the one the legacy alias prints.
+func TestUnknownProviderSharedPathHardErrors(t *testing.T) {
+	path := withTempConfig(t)
+	seedConfig(t, path, t.TempDir(), 0)
+
+	cmd := newUsageCmd()
+	cmd.SetArgs([]string{"typo"})
+	var out, errOut bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&errOut)
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("usage: %v", err)
+	}
+	aliasMsg := strings.TrimSpace(errOut.String())
+
+	// `list` itself has cobra.NoArgs and cannot receive a filter, so the
+	// shared path is driven directly.
+	table := newListCmd()
+	var listOut bytes.Buffer
+	table.SetOut(&listOut)
+	err := runAccountTable(table, "typo", accountColumns{usage: true})
+	if err == nil {
+		t.Fatal("the shared path accepted an unknown provider")
+	}
+	if err.Error() != aliasMsg {
+		t.Fatalf("shared-path message %q differs from the alias's %q", err.Error(), aliasMsg)
+	}
+}
+
+// TestUsageReadErrorMarksCellsAndWarns: a session-log read error must not
+// render as zeros. The affected row's four usage cells become "?", stderr
+// names the account dir, and the command still exits 0; a second account with
+// a readable dir keeps its numbers.
+func TestUsageReadErrorMarksCellsAndWarns(t *testing.T) {
+	path := withTempConfig(t)
+	broken, healthy := t.TempDir(), t.TempDir()
+	cfg := &config.Config{Providers: map[string]config.Provider{
+		"claude": {
+			EnvVar: "CLAUDE_CONFIG_DIR",
+			Accounts: map[string]config.Account{
+				"work": {Dir: broken, Quota: 100},
+				"play": {Dir: healthy, Quota: 0},
+			},
+		},
+	}}
+	if err := config.Save(path, cfg); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+	seedClaudeLogs(t, healthy)
+
+	old := aggregateUsage
+	aggregateUsage = func(d string) (usage.Totals, error) {
+		if d == broken {
+			return usage.Totals{}, errors.New("permission denied")
+		}
+		return old(d)
+	}
+	t.Cleanup(func() { aggregateUsage = old })
+
+	cmd := newListCmd()
+	cmd.SetArgs([]string{"--usage"})
+	var out, errOut bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&errOut)
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("list --usage must not fail on a read error: %v", err)
+	}
+	_, workRow := splitRows(t, out.String(), "claude", "work")
+	if want := []string{"?", "?", "?", "?"}; !slices.Equal(workRow[len(workRow)-4:], want) {
+		t.Fatalf("broken row usage cells = %v, want %v", workRow[len(workRow)-4:], want)
+	}
+	_, playRow := splitRows(t, out.String(), "claude", "play")
+	if want := []string{"30", "12", "42", "-"}; !slices.Equal(playRow[len(playRow)-4:], want) {
+		t.Fatalf("healthy row usage cells = %v, want %v", playRow[len(playRow)-4:], want)
+	}
+	if !strings.Contains(errOut.String(), broken) {
+		t.Fatalf("stderr does not name the broken account dir: %q", errOut.String())
 	}
 }
 
