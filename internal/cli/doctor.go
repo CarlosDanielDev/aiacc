@@ -16,6 +16,7 @@ import (
 
 	"github.com/CarlosDanielDev/aiacc/internal/config"
 	"github.com/CarlosDanielDev/aiacc/internal/provider"
+	"github.com/CarlosDanielDev/aiacc/internal/session"
 	"github.com/CarlosDanielDev/aiacc/internal/share"
 	"github.com/CarlosDanielDev/aiacc/internal/shell"
 	"github.com/spf13/cobra"
@@ -100,6 +101,7 @@ func diagnose(c *config.Config) []section {
 	return []section{
 		{"Commands", checkCommands(c)},
 		{"Launchers", checkLaunchers(c)},
+		{"Resume", checkResume(c)},
 		{"Shared assets", checkShared(c)},
 		{"Config surfaces", checkBase(c)},
 	}
@@ -422,8 +424,13 @@ func orphanLaunchers(binDir string, registered map[string]bool) []finding {
 		if registered[e.Name()] || strings.HasPrefix(e.Name(), ".") {
 			continue
 		}
-		// isAiaccLauncher skips symlinks and anything sizeable unread.
+		// isAiaccLauncher skips symlinks and anything sizeable unread. The
+		// resume shim is ours but is not an account launcher; the Resume
+		// section reports its state, so it is not an orphan here.
 		if isAiaccLauncher(filepath.Join(binDir, e.Name())) {
+			if b, err := os.ReadFile(filepath.Join(binDir, e.Name())); err == nil && shell.IsResumeShim(string(b)) {
+				continue
+			}
 			stale = append(stale, e.Name())
 		}
 	}
@@ -434,6 +441,102 @@ func orphanLaunchers(binDir string, registered map[string]bool) []finding {
 		fmt.Sprintf("%d launcher(s) for accounts aiacc no longer has", len(stale)),
 		append(bullets(stale),
 			"They still launch a profile nothing manages. Delete them from "+tildeize(binDir)+".")}}
+}
+
+// ---- resume ---------------------------------------------------------------
+
+// checkResume reports whether a bare `claude --resume <id>` — the resume line
+// claude itself prints — finds the sessions that live in profile config dirs.
+// Without the resume shim it does not: claude looks in ~/.claude only, and the
+// id's transcript is elsewhere. Read-only; the finding names the fix.
+func checkResume(c *config.Config) []finding {
+	dirs := claudeDirs(c)
+	matches := lookAll("claude")
+	first, firstBody := "", ""
+	if len(matches) > 0 {
+		if b, err := os.ReadFile(matches[0]); err == nil {
+			first, firstBody = matches[0], string(b)
+		}
+	}
+	shimPath := ""
+	for _, p := range matches {
+		if b, err := os.ReadFile(p); err == nil && shell.IsResumeShim(string(b)) {
+			shimPath = p
+			break
+		}
+	}
+	if len(dirs) == 0 {
+		if shimPath != "" {
+			return []finding{{sevWarn,
+				"claude: resume shim probing profile dirs aiacc no longer has",
+				[]string{"It still shadows every claude run. Delete " + tildeize(shimPath) + ", or re-run aiacc setup."}}}
+		}
+		return nil // no profiles, nothing to resolve — the passthrough case
+	}
+	if accountNamed(c, shimName) {
+		return []finding{{sevWarn,
+			"claude: an account named claude owns the resume shim's name",
+			[]string{
+				"The shim cannot be installed while a launcher uses that name, and",
+				"resuming these sessions outside their launcher fails with",
+				"\"No conversation found\" — rename the account with aiacc rename."}}}
+	}
+	sessions := 0
+	for _, d := range dirs {
+		if list, err := session.List(d.Dir); err == nil {
+			sessions += len(list)
+		}
+	}
+	if sessions == 0 {
+		return []finding{{sevOK,
+			fmt.Sprintf("claude: no sessions in %d profile dir(s) yet — nothing to resolve", len(dirs)), nil}}
+	}
+	if first == "" {
+		return nil // a missing claude is checkCommands' verdict; no second one here
+	}
+	if shell.IsResumeShim(firstBody) {
+		real := shell.ShimReal(firstBody)
+		if real == "" {
+			return []finding{{sevFail,
+				"claude: resume shim records no real claude",
+				[]string{"It shadows every claude run with nothing to exec.", "aiacc setup  rewrites it"}}}
+		}
+		if len(executables([]string{real})) == 0 {
+			return []finding{{sevFail,
+				fmt.Sprintf("claude: resume shim's claude %s is gone", tildeize(real)),
+				[]string{"It shadows every claude run and would fail to exec.", "aiacc setup  rewrites it"}}}
+		}
+		want, err := shell.ResumeShimScript(real, dirs)
+		if err != nil {
+			return []finding{{sevFail, "claude: cannot build the resume shim", []string{err.Error()}}}
+		}
+		if firstBody == want {
+			return []finding{{sevOK,
+				fmt.Sprintf("claude → resume shim → %s (%d session(s) in %d profile dir(s))",
+					tildeize(real), sessions, len(dirs)), nil}}
+		}
+		return []finding{{sevWarn,
+			"claude: resume shim is stale",
+			[]string{
+				"It no longer matches the config: a profile dir or its settings is",
+				"missing from its probe, and resumes it does not cover fall through",
+				"to plain claude and fail.",
+				"aiacc setup  rewrites it"}}}
+	}
+	if shimPath != "" {
+		return []finding{{sevWarn,
+			"claude: resume shim is behind claude on PATH",
+			[]string{
+				"PATH resolves claude to " + tildeize(first) + " first, so the shim never runs,",
+				"and resuming a profile session outside its launcher fails with",
+				"\"No conversation found\". Put " + tildeize(shimPath) + "'s directory first on PATH."}}}
+	}
+	return []finding{{sevWarn,
+		"claude: no resume shim — resuming a profile session outside its launcher fails",
+		[]string{
+			"The resume line claude prints carries no config dir, and plain claude",
+			"looks in ~/.claude only: \"No conversation found\".",
+			"aiacc setup  installs the shim"}}}
 }
 
 // ---- shared assets --------------------------------------------------------
