@@ -53,6 +53,7 @@ func NewRoot() *cobra.Command {
 		newDuplicateCmd(),
 		newHandoffCmd(),
 		newResumeCmd(),
+		newResumeDirCmd(),
 		newListCmd(),
 		newStatusCmd(),
 		newUsageCmd(),

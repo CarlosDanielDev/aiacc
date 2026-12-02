@@ -10,6 +10,7 @@ package shell
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -22,6 +23,10 @@ var (
 	// ErrUnsafeDir is returned when the directory is empty or contains a control
 	// character that could corrupt or escape the emitted statement.
 	ErrUnsafeDir = errors.New("unsafe directory value")
+	// ErrNotAbsolute is returned for a resume-shim path that is not absolute:
+	// the shim runs from whatever directory the user is in, so a relative path
+	// recorded at write time would resolve somewhere else at run time.
+	ErrNotAbsolute = errors.New("resume shim paths must be absolute")
 )
 
 var (
@@ -82,6 +87,100 @@ func LauncherScript(command, envVar, dir string, args ...string) (string, error)
 		LauncherMark + " — do not edit; re-run `aiacc setup`\n" +
 		"exec env " + envVar + "=" + PosixQuote(dir) + " " + command +
 		quoted(args, PosixQuote) + " \"$@\"\n", nil
+}
+
+// ShimMark opens line 3 of a resume shim, the line that tells it apart from an
+// account launcher that happens to share its name.
+const ShimMark = "# claude resume shim"
+
+// ResumeDir is one config dir a resume shim probes, with the launch args that
+// dir's launcher adds — the settings file — so a session resumed through the
+// shim talks to the same endpoint as one launched through the launcher.
+type ResumeDir struct {
+	Dir  string
+	Args []string
+}
+
+// ResumeShimScript returns an executable POSIX-sh script that shadows claude:
+// invoked with a resume id (`--resume <id>`, `--resume=<id>`, `-r <id>`) and no
+// CLAUDE_CONFIG_DIR in the environment, it looks for <dir>/projects/*/<id>.jsonl
+// in each dir, in order, and execs the recorded claude with that dir selected
+// and the dir's launch args. Every other invocation — no id, an id nothing
+// owns, or CLAUDE_CONFIG_DIR already set — execs the recorded claude unchanged,
+// so the shim is a no-op for users who never resume outside a launcher.
+//
+// real and every dir must be absolute paths recorded at write time; the script
+// never resolves claude by name, so it cannot recurse into itself. The id is
+// never embedded — it arrives as an argument at run time — so every value the
+// script carries is a validated, single-quoted path.
+func ResumeShimScript(real string, dirs []ResumeDir) (string, error) {
+	if !filepath.IsAbs(real) {
+		return "", ErrNotAbsolute
+	}
+	if err := validateDir(real); err != nil {
+		return "", err
+	}
+	if len(dirs) == 0 {
+		return "", ErrNotAbsolute // nothing to probe — no shim to write
+	}
+	for _, rd := range dirs {
+		if !filepath.IsAbs(rd.Dir) {
+			return "", ErrNotAbsolute
+		}
+		if err := validateDir(rd.Dir); err != nil {
+			return "", err
+		}
+		if err := validateArgs(rd.Args); err != nil {
+			return "", err
+		}
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "#!/bin/sh\n%s — do not edit; re-run `aiacc setup`\n", LauncherMark)
+	b.WriteString(ShimMark + " — a bare `claude --resume <id>` execs the claude below\n")
+	b.WriteString("# in the config dir that owns the id; every other run passes through.\n")
+	b.WriteString("# real: " + real + "\n")
+	b.WriteString("real=" + PosixQuote(real) + "\n")
+	b.WriteString("id=''\nneed=''\nfor a in \"$@\"\ndo\n")
+	b.WriteString("\t[ \"$need\" ] && { id=$a; need=''; continue; }\n")
+	b.WriteString("\tcase $a in\n\t--resume=*) id=${a#--resume=} ;;\n\t--resume|-r) need=1 ;;\n\tesac\ndone\n")
+	b.WriteString("if [ -n \"$id\" ] && [ -z \"${CLAUDE_CONFIG_DIR:-}\" ]\nthen\n\tfor d in")
+	for _, rd := range dirs {
+		b.WriteString(" " + PosixQuote(rd.Dir))
+	}
+	b.WriteString("\n\tdo\n\t\tfor f in \"$d\"/projects/*/\"$id\".jsonl\n\t\tdo\n")
+	b.WriteString("\t\t\t[ -f \"$f\" ] || continue\n\t\t\tcase $d in\n")
+	for _, rd := range dirs {
+		fmt.Fprintf(&b, "\t\t\t%s) exec env CLAUDE_CONFIG_DIR=\"$d\" \"$real\"", PosixQuote(rd.Dir))
+		for _, a := range rd.Args {
+			b.WriteString(" " + PosixQuote(a))
+		}
+		b.WriteString(" \"$@\" ;;\n")
+	}
+	b.WriteString("\t\t\tesac\n\t\tdone\n\tdone\nfi\nexec \"$real\" \"$@\"\n")
+	return b.String(), nil
+}
+
+// IsResumeShim reports whether body is a shim ResumeShimScript wrote: the
+// shebang, then the launcher mark, then the shim line. The mark appearing in a
+// script someone else wrote does not make a file ours.
+func IsResumeShim(body string) bool {
+	lines := strings.SplitN(body, "\n", 4)
+	return len(lines) >= 4 && lines[0] == "#!/bin/sh" &&
+		strings.HasPrefix(lines[1], LauncherMark) && strings.HasPrefix(lines[2], ShimMark)
+}
+
+// ShimReal is the claude path a resume shim records on its "# real:" line, ""
+// when body is not a shim carrying one.
+func ShimReal(body string) string {
+	if !IsResumeShim(body) {
+		return ""
+	}
+	for _, l := range strings.Split(body, "\n") {
+		if rest, ok := strings.CutPrefix(l, "# real: "); ok {
+			return rest
+		}
+	}
+	return ""
 }
 
 // quoted renders args as space-prefixed quoted words, "" when there are none —

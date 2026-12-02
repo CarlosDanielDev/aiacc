@@ -14,6 +14,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -103,6 +104,29 @@ func Find(configDir, id string) (Info, error) {
 	}
 	return Info{}, fmt.Errorf("session prefix %q is ambiguous, matches %s — use a longer prefix",
 		id, strings.Join(ids, ", "))
+}
+
+// idRe is the session id the transcript names allow: Claude Code ids are
+// hex-and-dash UUIDs. Anything else — a path separator, a glob metacharacter,
+// an empty string — cannot be a transcript name, and probing with it would
+// turn the id into part of a file pattern.
+var idRe = regexp.MustCompile(`^[0-9A-Za-z_-]+$`)
+
+// OwnerDir probes each config dir for the transcript file of session id,
+// <dir>/projects/*/<id>.jsonl, and returns the owning config dir — "" when
+// none has it, or when id cannot be a transcript name at all. The first dir
+// in order wins, so callers pass their preferred order. This is the probe the
+// resume shim and `aiacc resume-dir` share.
+func OwnerDir(id string, configDirs []string) string {
+	if !idRe.MatchString(id) {
+		return ""
+	}
+	for _, dir := range configDirs {
+		if hits, _ := filepath.Glob(filepath.Join(dir, "projects", "*", id+".jsonl")); len(hits) > 0 {
+			return dir
+		}
+	}
+	return ""
 }
 
 // ReadMeta scans a transcript for its cwd, title, branch, and a rough message

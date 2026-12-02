@@ -90,6 +90,30 @@ func doSetup(cfgPath string, replace bool) (tui.SetupResult, error) {
 	if err := writeAllLaunchers(c, binDir, replace, &res); err != nil {
 		return tui.SetupResult{}, err
 	}
+	// The resume shim: a bare `claude --resume <id>` must find sessions that
+	// live in a profile's config dir (issue #150). Written only when profiles
+	// exist to probe; an account named claude keeps the name for its launcher.
+	if dirs := claudeDirs(c); len(dirs) > 0 && !accountNamed(c, shimName) {
+		if real := realClaude(); real != "" {
+			content, err := shell.ResumeShimScript(real, dirs)
+			if err != nil {
+				return tui.SetupResult{}, err
+			}
+			backup, err := writeScript(binDir, shimName, content, replace)
+			if backup != "" {
+				res.Backups = append(res.Backups, backup)
+			}
+			var foreign foreignLauncher
+			switch {
+			case errors.As(err, &foreign):
+				res.Skipped = append(res.Skipped, string(foreign))
+			case err != nil:
+				return tui.SetupResult{}, err
+			default:
+				res.Names = append(res.Names, shimName)
+			}
+		}
+	}
 	// Record where the launchers went, so a later PATH change cannot make
 	// remove, sync or doctor look in the wrong directory.
 	if err := config.Update(cfgPath, func(c *config.Config) error {
@@ -174,18 +198,24 @@ var installLauncher = os.Rename
 // the gap before it runs, or simulate a filesystem without hard links.
 var linkLauncher = os.Link
 
-// writeLauncher writes a single executable launcher script. Something at the
-// path that aiacc did not write is never overwritten: it returns a
-// foreignLauncher, unless replace moves it aside first, to <name>.aiacc-bak (or
-// .aiacc-bak2, …), and returns that backup's path. The script is staged in a
-// temp file beside the target and then linked (or, failing that, exclusively
-// created) at the path, so nothing is written through a symlink there and
-// nothing that appears in the gap is overwritten.
+// writeLauncher writes a single executable launcher script, under
+// writeScript's install discipline.
 func writeLauncher(binDir, name string, replace bool, command, envVar, dir string, args ...string) (backup string, err error) {
 	content, err := shell.LauncherScript(command, envVar, dir, args...)
 	if err != nil {
 		return "", err
 	}
+	return writeScript(binDir, name, content, replace)
+}
+
+// writeScript installs an aiacc-generated script at binDir/name. Something at
+// the path that aiacc did not write is never overwritten: it returns a
+// foreignLauncher, unless replace moves it aside first, to <name>.aiacc-bak (or
+// .aiacc-bak2, …), and returns that backup's path. The script is staged in a
+// temp file beside the target and then linked (or, failing that, exclusively
+// created) at the path, so nothing is written through a symlink there and
+// nothing that appears in the gap is overwritten.
+func writeScript(binDir, name, content string, replace bool) (backup string, err error) {
 	staged, err := stageLauncher(binDir, name, content)
 	if err != nil {
 		return "", err
