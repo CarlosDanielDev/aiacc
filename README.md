@@ -260,10 +260,11 @@ missing.
 | `aiacc remove <provider> <account>` | Unregister an account; leaves the directory in place. _(picker: `d`)_ |
 | `aiacc handoff [provider] [from] [to]` | Copy a session between accounts to resume it there — Claude profiles only for now, the transcript format is Claude's. No args → interactive picker; `--session <id>`, `--launch`. _(picker: `h`)_ |
 | `aiacc resume [provider] [account]` | Resume a session in the same account, in its original directory — nothing is copied. No args → interactive picker; `--session <id>`, `--cwd <dir>`, `--print`, `--bypass`. Claude profiles only. _(picker: `u`, then `b` on the session list for bypass)_ |
+| `aiacc resume-dir <session-id>` | Print the config dir that owns a Claude session id, probing the default dir then every profile — for scripts that resume outside a launcher. See [Resuming from outside the launcher](#resuming-from-outside-the-launcher). |
 | `aiacc ai-memory <account> [args...]` | Run a claude or codex account under [ai-memory](https://github.com/akitaonrails/ai-memory), with its launcher and config dir set. Arguments after the account go to ai-memory, which passes them to the CLI except its own wrapper flags (`--yolo`, `--fresh`, …). See below. |
 | `aiacc link [provider] [account]` | Share your skills, sub-agents, commands and hooks with a profile (all of them by default). `--replace` takes over entries a profile owns; `--prune` removes dead links (asks first). |
 | `aiacc list` | Table of providers and their accounts. `--status` adds the active config dir and last-used time; `--usage` adds token totals and `USED/QUOTA` (`-` until the account has a `--quota`) from local session logs, so it is opt-in. |
-| `aiacc doctor` | Check that your launchers still work: duplicate installs, alias-only installs, stale launchers, dead shared links. Read-only; exits non-zero when something is broken. |
+| `aiacc doctor` | Check that your launchers still work: duplicate installs, alias-only installs, stale launchers, a missing or stale resume shim, dead shared links. Read-only; exits non-zero when something is broken. |
 
 ## ⚙️ Configuration
 
@@ -428,6 +429,38 @@ the provider's bypass flag (`--dangerously-skip-permissions` for claude) before
 `--resume <id>`, and is refused for a provider without one. In the picker, press
 `u` on the account; on the session list `b` (or space) toggles bypass — off on
 every open, shown in the title and legend.
+
+### Resuming from outside the launcher
+
+The resume line Claude Code itself prints — `claude --resume <id>` — carries no
+config dir. Pasted into a plain shell (a session orchestrator reopening saved
+resume records, another terminal), it looks in `~/.claude` and fails with
+"No conversation found", while the transcript lives in e.g. `~/.claude-glm`:
+the launcher's `CLAUDE_CONFIG_DIR` is scoped to that one process.
+
+`aiacc setup` closes the gap. When your config has claude profiles with their
+own config dirs, it also installs a `claude` **resume shim** ahead of the real
+CLI: invoked with a resume id (`--resume <id>`, `--resume=<id>`, `-r <id>`) and
+no `CLAUDE_CONFIG_DIR` set, it probes each profile's config dir for the
+transcript and execs the real claude there — with the profile's settings file,
+so the resumed session talks to the same endpoint as a launched one. Every
+other run (no id, an id nothing owns, a config dir already chosen, profiles
+that never existed) passes through the real claude unchanged; the shim records
+the CLI's absolute path at install time and never resolves `claude` by name,
+so it cannot recurse. Adding an account or changing its settings makes the
+shim stale — re-run `aiacc setup`, and `aiacc doctor` shows the shim's state
+under **Resume**.
+
+For scripts that would rather stay explicit, `aiacc resume-dir <id>` prints the
+config dir that owns the id:
+
+```sh
+cd <session-cwd> && CLAUDE_CONFIG_DIR=$(aiacc resume-dir <id>) claude --resume <id>
+```
+
+Nothing changes for users who never resume outside a launcher: without profile
+dirs no shim is written, and the shim's passthrough is an exec of the unchanged
+CLI.
 
 ## 🧠 Run an account under ai-memory
 
